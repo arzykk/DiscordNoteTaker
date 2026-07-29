@@ -1,0 +1,307 @@
+import json
+import re
+from pathlib import Path
+
+from faster_whisper import WhisperModel
+
+
+BASE_DIR = Path(__file__).resolve().parent
+SESSIONS_DIR = BASE_DIR / "data" / "sessions"
+
+MODEL_SIZE = "medium"
+DEVICE = "cuda"
+COMPUTE_TYPE = "float16"
+
+
+def load_participant_names(
+    session_dir: Path,
+) -> dict[str, str]:
+    """
+    Zwraca mapę:
+    Discord user ID -> wyświetlana nazwa użytkownika.
+    """
+
+    session_json_path = session_dir / "session.json"
+
+    if not session_json_path.exists():
+        return {}
+
+    try:
+        session_data = json.loads(
+            session_json_path.read_text(encoding="utf-8")
+        )
+    except (json.JSONDecodeError, OSError) as error:
+        print(f"Nie udało się odczytać session.json: {error}")
+        return {}
+
+    result: dict[str, str] = {}
+
+    for participant in session_data.get("participants", []):
+        user_id = str(participant.get("user_id", ""))
+        display_name = participant.get(
+            "display_name",
+            f"Użytkownik {user_id}",
+        )
+
+        if user_id:
+            result[user_id] = display_name
+
+    return result
+
+def find_newest_session() -> Path:
+    """
+    Znajduje najnowszy katalog sesji zawierający przynajmniej jeden WAV.
+    """
+
+    if not SESSIONS_DIR.exists():
+        raise FileNotFoundError(
+            f"Nie istnieje katalog sesji: {SESSIONS_DIR}"
+        )
+
+    sessions_with_audio = [
+        directory
+        for directory in SESSIONS_DIR.iterdir()
+        if directory.is_dir() and list(directory.glob("*.wav"))
+    ]
+
+    if not sessions_with_audio:
+        raise FileNotFoundError(
+            "Nie znaleziono żadnej sesji zawierającej pliki WAV."
+        )
+
+    return max(
+        sessions_with_audio,
+        key=lambda directory: directory.stat().st_mtime,
+    )
+
+
+def extract_user_id(wav_path: Path) -> str:
+    """
+    Pobiera ID użytkownika z nazwy user_123456789.wav.
+    """
+
+    match = re.search(r"user_(\d+)", wav_path.stem)
+
+    if match:
+        return match.group(1)
+
+    return wav_path.stem
+
+
+def format_timestamp(seconds: float) -> str:
+    total_seconds = int(seconds)
+
+    hours = total_seconds // 3600
+    minutes = (total_seconds % 3600) // 60
+    remaining_seconds = total_seconds % 60
+
+    return f"{hours:02d}:{minutes:02d}:{remaining_seconds:02d}"
+
+
+def transcribe_file(
+    model: WhisperModel,
+    wav_path: Path,
+) -> list[dict]:
+    """
+    Transkrybuje jeden plik WAV i zwraca listę segmentów.
+    """
+
+    print("-" * 60)
+    print(f"Transkrypcja: {wav_path.name}")
+
+    segments_generator, info = model.transcribe(
+        str(wav_path),
+        language="pl",
+        task="transcribe",
+        beam_size=5,
+        vad_filter=True,
+    )
+
+    segments: list[dict] = []
+
+    for segment in segments_generator:
+        text = segment.text.strip()
+
+        if not text:
+            continue
+
+        transcript_segment = {
+            "start": round(segment.start, 2),
+            "end": round(segment.end, 2),
+            "text": text,
+        }
+
+        segments.append(transcript_segment)
+
+        print(
+            f"[{format_timestamp(segment.start)}"
+            f"–{format_timestamp(segment.end)}] "
+            f"{text}"
+        )
+
+    print(f"Liczba segmentów: {len(segments)}")
+
+    return segments
+
+
+def save_user_transcript(
+    wav_path: Path,
+    segments: list[dict],
+) -> Path:
+    """
+    Zapisuje transkrypt konkretnego użytkownika obok pliku WAV.
+    """
+
+    output_path = wav_path.with_suffix(".txt")
+
+    lines = [
+        (
+            f"[{format_timestamp(segment['start'])}"
+            f"–{format_timestamp(segment['end'])}] "
+            f"{segment['text']}"
+        )
+        for segment in segments
+    ]
+
+    output_path.write_text(
+        "\n".join(lines),
+        encoding="utf-8",
+    )
+
+    return output_path
+
+
+def save_session_outputs(
+    session_dir: Path,
+    users: list[dict],
+) -> None:
+    """
+    Zapisuje zbiorczy JSON i Markdown całej sesji.
+    """
+
+    json_output = session_dir / "transcript_by_user.json"
+
+    json_output.write_text(
+        json.dumps(
+            {
+                "session_id": session_dir.name,
+                "users": users,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    markdown_lines = [
+        f"# Transkrypt sesji {session_dir.name}",
+        "",
+    ]
+
+    for user in users:
+        markdown_lines.append(
+            f"## {user['display_name']}"
+        )
+        markdown_lines.append("")
+
+        if not user["segments"]:
+            markdown_lines.append(
+                "_Nie rozpoznano żadnej wypowiedzi._"
+            )
+            markdown_lines.append("")
+            continue
+
+        for segment in user["segments"]:
+            markdown_lines.append(
+                f"**[{format_timestamp(segment['start'])}"
+                f"–{format_timestamp(segment['end'])}]** "
+                f"{segment['text']}"
+            )
+
+        markdown_lines.append("")
+
+    markdown_output = session_dir / "transcript_by_user.md"
+
+    markdown_output.write_text(
+        "\n".join(markdown_lines),
+        encoding="utf-8",
+    )
+
+    print("=" * 60)
+    print(f"Zapisano JSON: {json_output}")
+    print(f"Zapisano Markdown: {markdown_output}")
+
+
+def main() -> None:
+    session_dir = find_newest_session()
+    wav_files = sorted(session_dir.glob("*.wav"))
+    participant_names = load_participant_names(session_dir)
+
+    print("=" * 60)
+    print(f"Przetwarzana sesja: {session_dir}")
+    print(f"Liczba plików WAV: {len(wav_files)}")
+    print(f"Ładowanie modelu: {MODEL_SIZE}")
+    print("=" * 60)
+
+    # Model jest ładowany tylko raz,
+    # a następnie wykorzystany dla wszystkich użytkowników.
+    model = WhisperModel(
+        MODEL_SIZE,
+        device=DEVICE,
+        compute_type=COMPUTE_TYPE,
+    )
+
+    users: list[dict] = []
+
+    for wav_path in wav_files:
+        user_id = extract_user_id(wav_path)
+        display_name = participant_names.get(
+            user_id,
+            f"Użytkownik {user_id}",
+        )
+
+        try:
+            segments = transcribe_file(
+                model=model,
+                wav_path=wav_path,
+            )
+
+            transcript_path = save_user_transcript(
+                wav_path=wav_path,
+                segments=segments,
+            )
+
+            users.append(
+                {
+                    "user_id": user_id,
+                    "display_name": display_name,
+                    "wav_file": wav_path.name,
+                    "transcript_file": transcript_path.name,
+                    "segments": segments,
+                }
+            )
+
+        except Exception as error:
+            print(
+                f"Błąd podczas transkrypcji "
+                f"{wav_path.name}: {error!r}"
+            )
+
+            users.append(
+                {
+                    "user_id": user_id,
+                    "display_name": display_name,
+                    "wav_file": wav_path.name,
+                    "error": str(error),
+                    "segments": [],
+                }
+            )
+
+    save_session_outputs(
+        session_dir=session_dir,
+        users=users,
+    )
+
+
+if __name__ == "__main__":
+    main()

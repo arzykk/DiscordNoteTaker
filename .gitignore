@@ -1,0 +1,17 @@
+# Sekrety
+.env
+
+# Środowisko wirtualne
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# PyCharm
+.idea/
+
+# Dane aplikacji
+data/
+recordings/
+transcripts/
