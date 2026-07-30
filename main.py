@@ -3,6 +3,8 @@ import os
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+
+from analysis import analysis_service
 from post_transcription_view import PostTranscriptionView
 from transcribe_session import process_session
 import asyncio
@@ -66,47 +68,40 @@ async def handle_analysis_action(
     session_dir: Path,
     custom_prompt: str | None,
 ) -> None:
-    """
-    Tymczasowa obsługa przycisków.
-
-    W kolejnym etapie tutaj zostanie podłączony model językowy.
-    """
-
-    action_names = {
-        "summary": "Podsumowanie spotkania",
-        "next_meeting": "Scope następnego spotkania",
-        "custom": "Własna analiza",
-    }
-
-    action_name = action_names.get(
-        action,
-        action,
-    )
-
-    print("=" * 60)
-    print("Wybrano analizę")
-    print(f"Sesja: {session_dir.name}")
-    print(f"Rodzaj: {action}")
-    print(f"Polecenie: {custom_prompt}")
-    print("=" * 60)
-
-    message = (
-        f"Wybrano działanie: **{action_name}**\n"
-        f"Sesja: `{session_dir.name}`"
-    )
-
-    if custom_prompt:
-        message += (
-            "\n\nInstrukcja użytkownika:\n"
-            f"> {custom_prompt}"
+    try:
+        await interaction.followup.send(
+            "⏳ Rozpoczynam analizę transkryptu.",
+            ephemeral=True,
         )
 
-    await interaction.channel.send(message)
+        result_path = await asyncio.to_thread(
+            analysis_service.analyze,
+            session_dir,
+            action,
+            custom_prompt,
+        )
 
-    await interaction.followup.send(
-        f"Zlecenie **{action_name}** zostało przyjęte.",
-        ephemeral=True,
-    )
+        await interaction.channel.send(
+            content=(
+                f"✅ Analiza sesji "
+                f"`{session_dir.name}` została zakończona."
+            ),
+            file=discord.File(
+                str(result_path),
+                filename=result_path.name,
+            ),
+        )
+
+    except Exception as error:
+        print(
+            f"Błąd analizy {action}: {error!r}"
+        )
+
+        await interaction.followup.send(
+            f"❌ Nie udało się wykonać analizy.\n"
+            f"Błąd: `{type(error).__name__}`",
+            ephemeral=True,
+        )
 
 def load_session_owner_id(
     session_dir: Path,

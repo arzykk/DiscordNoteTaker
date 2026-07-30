@@ -128,7 +128,16 @@ def transcribe_file(
     wav_path: Path,
 ) -> list[dict]:
     """
-    Transkrybuje jeden plik WAV i zwraca listę segmentów.
+    Transkrybuje pełny plik WAV jednego użytkownika.
+
+    Zwraca:
+    - segmenty tekstu,
+    - timestamp początku i końca segmentu,
+    - timestampy każdego rozpoznanego słowa,
+    - prawdopodobieństwo rozpoznania słowa.
+
+    Pełny plik użytkownika jest transkrybowany jako całość,
+    dzięki czemu Whisper zachowuje kontekst wypowiedzi.
     """
 
     print("-" * 60)
@@ -136,38 +145,106 @@ def transcribe_file(
 
     segments_generator, info = model.transcribe(
         str(wav_path),
+
+        # Wymuszamy język polski.
         language="pl",
+
+        # Model ma przepisywać wypowiedź, a nie tłumaczyć jej.
         task="transcribe",
+
+        # Większa liczba ścieżek wyszukiwania może poprawić jakość,
+        # kosztem dłuższego czasu działania.
         beam_size=5,
+
+        # Nie używamy dodatkowego VAD, ponieważ WAV jest już
+        # poprawnie nagrany, a VAD może ucinać ciche głoski.
         vad_filter=False,
+
+        # Whisper wykorzystuje wcześniejszy tekst jako kontekst
+        # dla kolejnych części nagrania.
         condition_on_previous_text=True,
+
+        # Kluczowa opcja potrzebna do późniejszego ułożenia
+        # rozmowy chronologicznie.
+        word_timestamps=True,
     )
 
-    segments: list[dict] = []
+    print(
+        f"Język: {info.language}, "
+        f"prawdopodobieństwo: "
+        f"{info.language_probability:.3f}"
+    )
 
+    transcript_segments: list[dict] = []
+
+    # segments_generator jest generatorem.
+    # Faktyczna transkrypcja wykonuje się podczas tej pętli.
     for segment in segments_generator:
-        text = segment.text.strip()
+        segment_text = segment.text.strip()
 
-        if not text:
+        if not segment_text:
             continue
 
+        words: list[dict] = []
+
+        # Przy word_timestamps=True segment.words powinno
+        # zawierać osobne słowa wraz z ich czasem.
+        for word in segment.words or []:
+            word_text = word.word
+
+            # Nie stosujemy strip() dla pojedynczego słowa.
+            # Faster-whisper często przechowuje spację na początku,
+            # np. " przygotować". Jest ona później potrzebna
+            # przy poprawnym składaniu całego zdania.
+            if not word_text:
+                continue
+
+            words.append(
+                {
+                    "start": round(float(word.start), 3),
+                    "end": round(float(word.end), 3),
+                    "word": word_text,
+                    "probability": round(
+                        float(
+                            getattr(
+                                word,
+                                "probability",
+                                0.0,
+                            )
+                        ),
+                        3,
+                    ),
+                }
+            )
+
         transcript_segment = {
-            "start": round(segment.start, 2),
-            "end": round(segment.end, 2),
-            "text": text,
+            "start": round(float(segment.start), 3),
+            "end": round(float(segment.end), 3),
+            "text": segment_text,
+            "words": words,
         }
 
-        segments.append(transcript_segment)
+        transcript_segments.append(
+            transcript_segment
+        )
 
         print(
             f"[{format_timestamp(segment.start)}"
             f"–{format_timestamp(segment.end)}] "
-            f"{text}"
+            f"{segment_text}"
         )
 
-    print(f"Liczba segmentów: {len(segments)}")
+        print(
+            f"  Liczba słów z timestampami: "
+            f"{len(words)}"
+        )
 
-    return segments
+    print(
+        f"Liczba segmentów: "
+        f"{len(transcript_segments)}"
+    )
+
+    return transcript_segments
 
 
 def save_user_transcript(
@@ -199,30 +276,16 @@ def save_user_transcript(
 def process_session(
     session_dir: Path,
 ) -> tuple[Path, Path]:
-    """
-    Transkrybuje wszystkie WAV-y wskazanej sesji.
-    """
-
-    if not session_dir.exists():
-        raise FileNotFoundError(
-            f"Nie istnieje katalog sesji: {session_dir}"
-        )
-
     wav_files = sorted(session_dir.glob("*.wav"))
 
     if not wav_files:
         raise FileNotFoundError(
-            f"Sesja nie zawiera plików WAV: {session_dir}"
+            f"Brak plików WAV w sesji: {session_dir}"
         )
 
     participant_names = load_participant_names(session_dir)
-
-    print("=" * 60)
-    print(f"Przetwarzana sesja: {session_dir}")
-    print(f"Liczba plików WAV: {len(wav_files)}")
-    print("=" * 60)
-
     model = get_model()
+
     users: list[dict] = []
 
     for wav_path in wav_files:
@@ -233,47 +296,41 @@ def process_session(
             f"Użytkownik {user_id}",
         )
 
-        try:
-            segments = transcribe_file(
-                model=model,
-                wav_path=wav_path,
-            )
+        segments = transcribe_file(
+            model=model,
+            wav_path=wav_path,
+        )
 
-            transcript_path = save_user_transcript(
-                wav_path=wav_path,
-                segments=segments,
-            )
+        transcript_path = save_user_transcript(
+            wav_path=wav_path,
+            segments=segments,
+        )
 
-            users.append(
-                {
-                    "user_id": user_id,
-                    "display_name": display_name,
-                    "wav_file": wav_path.name,
-                    "transcript_file": transcript_path.name,
-                    "segments": segments,
-                }
-            )
+        users.append(
+            {
+                "user_id": user_id,
+                "display_name": display_name,
+                "wav_file": wav_path.name,
+                "transcript_file": transcript_path.name,
+                "segments": segments,
+            }
+        )
 
-        except Exception as error:
-            print(
-                f"Błąd transkrypcji pliku "
-                f"{wav_path.name}: {error!r}"
-            )
-
-            users.append(
-                {
-                    "user_id": user_id,
-                    "display_name": display_name,
-                    "wav_file": wav_path.name,
-                    "error": str(error),
-                    "segments": [],
-                }
-            )
-
-    return save_session_outputs(
+    # Zachowujemy wersję pogrupowaną jako materiał diagnostyczny.
+    save_session_outputs(
         session_dir=session_dir,
         users=users,
     )
+
+    # Tworzymy wersję chronologiczną bez ponownego
+    # transkrybowania krótkich fragmentów.
+    from merge_transcripts import build_merged_transcript
+
+    merged_json_path, merged_markdown_path = (
+        build_merged_transcript(session_dir)
+    )
+
+    return merged_json_path, merged_markdown_path
 
 def save_session_outputs(
     session_dir: Path,
