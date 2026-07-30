@@ -1,14 +1,20 @@
 import json
 import os
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from post_transcription_view import PostTranscriptionView
+from transcribe_session import process_session
+import asyncio
+from timestamped_sink import TimestampedWaveSink
 
 import discord
 from dotenv import load_dotenv
 
 
 load_dotenv()
+transcription_lock = asyncio.Lock()
+background_tasks: set[asyncio.Task] = set()
 
 SESSIONS_DIR = Path("data") / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -33,6 +39,13 @@ except ValueError as error:
         "DISCORD_GUILD_ID musi być liczbą."
     ) from error
 
+logging.basicConfig(
+    level=logging.INFO,
+    format=(
+        "%(asctime)s | %(levelname)s | "
+        "%(name)s | %(message)s"
+    ),
+)
 
 intents = discord.Intents.default()
 intents.voice_states = True
@@ -47,8 +60,136 @@ async def on_ready() -> None:
     print(f"ID bota: {bot.user.id if bot.user else 'brak'}")
     print("=" * 50)
 
+async def handle_analysis_action(
+    interaction: discord.Interaction,
+    action: str,
+    session_dir: Path,
+    custom_prompt: str | None,
+) -> None:
+    """
+    Tymczasowa obsługa przycisków.
+
+    W kolejnym etapie tutaj zostanie podłączony model językowy.
+    """
+
+    action_names = {
+        "summary": "Podsumowanie spotkania",
+        "next_meeting": "Scope następnego spotkania",
+        "custom": "Własna analiza",
+    }
+
+    action_name = action_names.get(
+        action,
+        action,
+    )
+
+    print("=" * 60)
+    print("Wybrano analizę")
+    print(f"Sesja: {session_dir.name}")
+    print(f"Rodzaj: {action}")
+    print(f"Polecenie: {custom_prompt}")
+    print("=" * 60)
+
+    message = (
+        f"Wybrano działanie: **{action_name}**\n"
+        f"Sesja: `{session_dir.name}`"
+    )
+
+    if custom_prompt:
+        message += (
+            "\n\nInstrukcja użytkownika:\n"
+            f"> {custom_prompt}"
+        )
+
+    await interaction.channel.send(message)
+
+    await interaction.followup.send(
+        f"Zlecenie **{action_name}** zostało przyjęte.",
+        ephemeral=True,
+    )
+
+def load_session_owner_id(
+    session_dir: Path,
+) -> int:
+    session_json_path = session_dir / "session.json"
+
+    if not session_json_path.exists():
+        raise FileNotFoundError(
+            f"Nie znaleziono pliku: {session_json_path}"
+        )
+
+    session_data = json.loads(
+        session_json_path.read_text(
+            encoding="utf-8",
+        )
+    )
+
+    started_by_id = session_data.get(
+        "started_by_id",
+    )
+
+    if not started_by_id:
+        raise ValueError(
+            "session.json nie zawiera started_by_id."
+        )
+
+    return int(started_by_id)
+
+async def transcribe_session_in_background(
+    session_dir: Path,
+    text_channel: discord.TextChannel,
+) -> None:
+    """
+    Uruchamia transkrypcję poza główną pętlą bota.
+    """
+
+    try:
+        await text_channel.send(
+            f"⏳ Rozpoczynam transkrypcję sesji "
+            f"`{session_dir.name}`."
+        )
+
+        async with transcription_lock:
+            json_path, markdown_path = await asyncio.to_thread(
+                process_session,
+                session_dir,
+            )
+
+        owner_id = load_session_owner_id(
+            session_dir,
+        )
+
+        view = PostTranscriptionView(
+            session_dir=session_dir,
+            transcript_md=markdown_path,
+            transcript_json=json_path,
+            owner_id=owner_id,
+            action_handler=handle_analysis_action,
+        )
+
+        await text_channel.send(
+            content=(
+                f"✅ Zakończono transkrypcję sesji "
+                f"`{session_dir.name}`.\n\n"
+                "Co zrobić z transkrypcją?"
+            ),
+            view=view,
+        )
+
+    except Exception as error:
+        print(
+            f"Błąd automatycznej transkrypcji "
+            f"{session_dir.name}: {error!r}"
+        )
+
+        await text_channel.send(
+            f"❌ Nie udało się przetworzyć sesji "
+            f"`{session_dir.name}`.\n"
+            f"Błąd: `{type(error).__name__}`"
+        )
+
 async def recording_finished(
-    sink: discord.sinks.WaveSink,
+    sink: TimestampedWaveSink,
     text_channel: discord.TextChannel,
     session_dir_text: str,
 ) -> None:
@@ -156,14 +297,45 @@ async def recording_finished(
             "Nagrywanie zakończone, ale sink nie zawierał audio."
         )
 
+    transcription_task = asyncio.create_task(
+        transcribe_session_in_background(
+            session_dir=session_dir,
+            text_channel=text_channel,
+        ),
+        name=f"transcription-{session_dir.name}",
+    )
 
-@bot.slash_command(
-    name="ping",
-    description="Sprawdza, czy bot działa.",
-    guild_ids=[guild_id],
-)
-async def ping(ctx: discord.ApplicationContext) -> None:
-    await ctx.respond("Pong! Bot działa poprawnie.")
+    # Przechowujemy referencję do czasu uruchomienia zadania.
+    # Zapobiega to przedwczesnemu usunięciu obiektu zadania.
+    background_tasks.add(transcription_task)
+    transcription_task.add_done_callback(
+        background_tasks.discard
+    )
+
+    timeline_path = session_dir / "audio_timeline.json"
+
+    timeline_data = {
+        "session_id": session_dir.name,
+        "gap_ms": sink.gap_ms,
+        "events": sink.get_timeline(),
+    }
+
+    timeline_path.write_text(
+        json.dumps(
+            timeline_data,
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    print(
+        f"Zapisano oś czasu: {timeline_path.resolve()}"
+    )
+    print(
+        f"Liczba wypowiedzi: "
+        f"{len(timeline_data['events'])}"
+    )
 
 @bot.slash_command(
     name="join",
@@ -371,7 +543,9 @@ async def record_start(
             encoding="utf-8",
         )
 
-        sink = discord.sinks.WaveSink()
+        sink = TimestampedWaveSink(
+            gap_ms=900,
+        )
 
         voice_client.start_recording(
             sink,
@@ -453,7 +627,7 @@ async def record_stop(
 
         await ctx.send_followup(
             "Zatrzymano nagrywanie. "
-            "Pliki WAV są teraz zapisywane."
+            "Pliki WAV zostaną zapisane, a następnie rozpocznie się transkrypcja."
         )
 
     except Exception as error:
